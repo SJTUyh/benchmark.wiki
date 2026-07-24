@@ -162,40 +162,41 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Start([用户 CLI: 配置 type + generation_kwargs.lora_data_map_file]) --> Load[Model.__init__]
-    Load --> ReadJson{lora_data_map_file<br/>存在?}
-    ReadJson -- 是 --> Parse[解析 JSON 为 dict]
-    ReadJson -- 否 --> SetNone1[self.lora_data_map = None]
-    Parse --> Save[写入 self.lora_data_map]
-    Save --> EnterLoop[GenInferencer 遍历 dataset]
+    Start["用户 CLI: 配置 type 与 generation_kwargs.lora_data_map_file"]
+    Load["Model.__init__: 读取并保存 LoRA 映射表"]
+    ReadJson{"lora_data_map_file 是否存在?"}
+    ReadJson -- 是 --> Parse["解析 JSON 为 dict"]
+    ReadJson -- 否 --> SetNone1["self.lora_data_map = None"]
+    Parse --> Save["写入 self.lora_data_map"]
+    Save --> EnterLoop["GenInferencer 遍历 dataset"]
     SetNone1 --> EnterLoop
 
-    EnterLoop --> PerCase[do_request 每个 case]
-    PerCase --> PopIdx[pop index -> 局部变量]
-    PopIdx --> SetDataId[output.data_id = index]
-    SetDataId --> CallGenerate[await model.generate input + output + **args]
+    EnterLoop --> PerCase["do_request 处理每个 case"]
+    PerCase --> PopIdx["pop index 到局部变量"]
+    PopIdx --> SetDataId["output.data_id = index"]
+    SetDataId --> CallGenerate["await model.generate, 传 input + output + kwargs"]
 
-    CallGenerate --> CallRequestBody[await get_request_body input + max_out_len + output + **args]
-    CallRequestBody --> Resolve[_resolve_lora_model_name output]
+    CallGenerate --> CallRequestBody["await get_request_body, 传 input + max_out_len + output + kwargs"]
+    CallRequestBody --> Resolve["_resolve_lora_model_name, 读取 output"]
 
-    Resolve --> CheckMap{self.lora_data_map<br/>非空?}
-    CheckMap -- 否 --> BaseModel[使用 self.model: base 模型名]
-    CheckMap -- 是 --> GetDataId{getattr output.data_id 存在?}
+    Resolve --> CheckMap{"self.lora_data_map 非空?"}
+    CheckMap -- 否 --> BaseModel["使用 self.model 走 base 模型"]
+    CheckMap -- 是 --> GetDataId{"output.data_id 是否存在?"}
     GetDataId -- 否 --> BaseModel
-    GetDataId -- 是 --> Lookup[lora_data_map.get f"{data_id}"]
-    Lookup --> Hit{命中?}
+    GetDataId -- 是 --> Lookup["lora_data_map.get key 为字符串化的 data_id"]
+    Lookup --> Hit{"命中?"}
 
     Hit -- 否 --> BaseModel
-    Hit -- 是 --> WhichProtocol{协议类型}
+    Hit -- 是 --> WhichProtocol{"协议类型"}
 
-    WhichProtocol -- vLLM Chat / vLLM Completions --> OverrideModel[request_body model = lora_model_name]
-    WhichProtocol -- TGI / MindIE --> WriteAdp[parameters.adapter_id = lora_model_name]
+    WhichProtocol -- vLLM Chat / Completions --> OverrideModel["request_body.model = lora_model_name"]
+    WhichProtocol -- TGI / MindIE --> WriteAdp["parameters.adapter_id = lora_model_name"]
 
-    OverrideModel --> Send[HTTP 发往 vLLM Server]
+    OverrideModel --> Send["HTTP 发往后端 Server"]
     WriteAdp --> Send
     BaseModel --> Send
 
-    Send --> Done([case 完成])
+    Send --> Done(["case 完成"])
 ```
 
 #### 4.2.2 流程说明
