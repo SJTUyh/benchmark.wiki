@@ -289,32 +289,32 @@ classDiagram
 sequenceDiagram
     participant CLI as CLI 启动
     participant Cfg as Config 解析
-    participant M as VLLMCustomAPI/TGI/Mindie 实例
+    participant M as 模型实例 VLLM 或 TGI 或 Mindie
     participant FI as GenInferencer
     participant RO as RequestOutput
-    participant SRV as vLLM/TGI/MindIE Server
+    participant SRV as 后端推理服务 vLLM 或 TGI 或 MindIE
 
     CLI->>Cfg: 读 generation_kwargs.lora_data_map_file
-    Cfg->>M: model.__init__(generation_kwargs)
-    M->>M: self.lora_data_map = _load_lora_data_map(generation_kwargs)
-    Note over M: JSON 解析失败 → None（warning 日志）
+    Cfg->>M: model.__init__ 传入 generation_kwargs
+    M->>M: self.lora_data_map = _load_lora_data_map
+    Note over M: JSON 解析失败则置 None 并打印 warning 日志
 
     CLI->>FI: 启动推理
-    loop 每个 case (data)
-        FI->>FI: data.pop("index")
-        FI->>RO: RequestOutput(perf_mode); output.uuid = uid; output.data_id = index
-        FI->>M: await model.generate(input, max_out_len, output, session=session, **data)
-        M->>M: get_request_body(...)
-        M->>RO: lora_model_name = _resolve_lora_model_name(output)
-        alt vLLM
-            M->>M: 命中 → request_body["model"] = lora_model_name
-            M->>SRV: POST /v1/chat/completions 或 /v1/completions
-        else TGI / MindIE
-            M->>M: 命中 → generation_kwargs["adapter_id"] = lora_model_name
-            M->>SRV: POST /generate[stream] 或 /infer
+    loop 每个 case 数据
+        FI->>FI: data.pop 取出 index 字段
+        FI->>RO: 构造 RequestOutput 并写入 uuid 与 data_id
+        FI->>M: await model.generate 传入 input / max_out_len / output / 其余 kwargs
+        M->>M: 调用 get_request_body 组装请求体
+        M->>RO: _resolve_lora_model_name 读取 output
+        alt vLLM 协议
+            M->>M: 命中则把 request_body 的 model 字段覆写为 lora_model_name
+            M->>SRV: POST chat completions 或 completions 接口
+        else TGI 或 MindIE 协议
+            M->>M: 命中则把 generation_kwargs 的 adapter_id 字段设为 lora_model_name
+            M->>SRV: POST generate 或 generate_stream 或 infer 接口
         end
         SRV-->>M: 推理响应
-        M->>FI: await parse_stream_response / 解析返回
+        M->>FI: 异步解析返回结果
     end
 ```
 
