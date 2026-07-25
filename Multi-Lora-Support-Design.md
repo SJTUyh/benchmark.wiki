@@ -1,10 +1,5 @@
 # Multi-LoRA 支持 - 实现设计说明书
 
-> 适用版本：ais_bench benchmark（`d:\for_developing\syh_benchmark\benchmark\ais_bench`）
-> 参考实现：benchmark-mindie-old 插件（`d:\for_developing\syh_benchmark\benchmark-mindie-old\mindie_ais_bench_backend`）
-
----
-
 ## 1. Story概述
 
 ### 1.1 背景
