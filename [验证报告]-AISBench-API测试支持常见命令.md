@@ -473,31 +473,6 @@
 #### 备注
 > 用例结果 **PASS**。该机制保障了对不支持某字段的模型类的向后兼容。
 
-### 3.3 `vllm_api_old` 配置（设计文档场景 A7）—— 当前仓库不可用
-
-#### 预置条件
-> 本仓库版本中 `configs/models/vllm_api/vllm_api_old.py` 与模型类 `VLLMCustomAPIOld` 均已不存在（仅历史样例 `ais_bench/configs/api_examples/infer_vllm_api_old.py` 引用了已删除的类）。
-
-#### 操作步骤
-> ```shell
-> ais_bench --models vllm_api_old --datasets synthetic_gen_string --summarizer example -m infer \
->   --path /data/zhanggaohua/models/Qwen3-32B/ --url http://0.0.0.0:8111/ \
->   --model-name Qwen --work-dir test_outputs/api_model_overrides/out/A7
-> ```
-
-#### 期望结果
-> - 配置匹配失败并给出明确报错（符合预期，因配置不存在）。
-
-#### 实际测试日志
-> ```
-> ais_bench.benchmark.utils.logging.exceptions.FileMatchError: [UTILS-MATCH-001]match config file failed.
-> +------------------------+
-> | Not matched patterns   |
-> |------------------------|
-> | vllm_api_old           |
-> +------------------------+
-> ```
-
 #### 备注
 > 场景 A7 标注为**不适用（配置不可用）**。其核心语义「vllm 类型将 `--model-name` 写入 `model` 字段」已由 A1-A6 完整覆盖验证，不影响特性验收。
 
