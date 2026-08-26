@@ -14,27 +14,28 @@
 
 ```mermaid
 graph LR
-    User[用户在命令行传入 API 模型通用参数]
+    User["用户在命令行传入 API 模型通用参数"]
+    User --> AP
 
-    subgraph CLI层
-        AP[argument_parser.py<br/>ArgumentParser] --> |新增 api_model_args 命令组| ARGS[args 命名空间]
+    subgraph cli_layer["CLI层"]
+        AP["argument_parser.py<br/>ArgumentParser"] -->|"新增 api_model_args 命令组"| ARGS["args 命名空间"]
     end
 
-    subgraph 配置加载层
-        CM[config_manager.py<br/>ConfigManager]
+    subgraph config_layer["配置加载层"]
+        CM["config_manager.py<br/>ConfigManager"]
         ARGS --> CM
-        CM --> |加载 models config| LOAD[configs/models/*.py<br/>mindie/tgi/triton/vllm]
-        LOAD --> MD[model dict 列表]
-        CM --> |新增 覆盖逻辑| OVERRIDE[apply_cli_api_model_overrides]
+        CM -->|"加载 models config"| LOAD["configs/models/*.py<br/>mindie/tgi/triton/vllm"]
+        LOAD --> MD["model dict 列表"]
+        CM -->|"新增 覆盖逻辑"| OVERRIDE["apply_cli_api_model_overrides"]
         MD --> OVERRIDE
         ARGS --> OVERRIDE
-        OVERRIDE --> CFG[cfg['models'] 覆盖后]
+        OVERRIDE --> CFG["cfg 覆盖后的 models"]
     end
 
-    subgraph 构建/运行层
-        CFG --> BUILD[utils/config/build.py<br/>build_model_from_cfg]
-        BUILD --> VALIDATE[validate_model_cfg 校验]
-        BUILD --> API[models/api_models<br/>VLLMCustomAPI/TritonCustomAPI/...]
+    subgraph build_layer["构建/运行层"]
+        CFG --> BUILD["utils/config/build.py<br/>build_model_from_cfg"]
+        BUILD --> VALIDATE["validate_model_cfg 校验"]
+        BUILD --> API["models/api_models<br/>VLLMCustomAPI/TritonCustomAPI"]
     end
 ```
 
@@ -69,36 +70,36 @@ graph LR
 
 ```mermaid
 flowchart TD
-    A[命令行参数] --> B[ArgumentParser.parse_args 解析 api_model_args 组]
-    B --> C[args 进入 ConfigManager]
-    C --> D{入口类型}
-    D -->|--config| E[Config.fromfile 加载, merge cli_args]
-    D -->|--models/--datasets| F[_load_models_config 加载 model dict 列表]
+    A["命令行参数"] --> B["ArgumentParser.parse_args 解析 api_model_args 组"]
+    B --> C["args 进入 ConfigManager"]
+    C --> D{"入口类型"}
+    D -->|"--config"| E["Config.fromfile 加载, merge cli_args"]
+    D -->|"--models/--datasets"| F["_load_models_config 加载 model dict 列表"]
 
-    E --> G[对 config models 应用覆盖]
-    F --> H[对已加载 models 应用覆盖]
+    E --> G["对 config models 应用覆盖"]
+    F --> H["对已加载 models 应用覆盖"]
 
-    subgraph 覆盖过程 apply_cli_api_model_overrides
-        G --> I[遍历每个 model dict]
+    subgraph override_flow["覆盖过程 apply_cli_api_model_overrides"]
+        G --> I["遍历每个 model dict"]
         H --> I
-        I --> J{--model-name 显式?}
-        J -->|是| K[_resolve_model_field_name 按 type 签名]
-        K --> L{接收 model/model_name?}
-        L -->|model| L1[model_cfg[model]=值]
-        L -->|model_name| L2[model_cfg[model_name]=值]
-        L -->|都不接收| L3[logger.warning 并跳过]
-        J -->|否| M
-        L1 --> M[遍历其余通用字段]
+        I --> J{"--model-name 显式?"}
+        J -->|"是"| K["_resolve_model_field_name 按 type 签名"]
+        K --> L{"接收 model/model_name?"}
+        L -->|"model"| L1["model_cfg model 字段赋值"]
+        L -->|"model_name"| L2["model_cfg model_name 字段赋值"]
+        L -->|"都不接收"| L3["logger.warning 并跳过"]
+        J -->|"否"| M["遍历其余通用字段"]
+        L1 --> M
         L2 --> M
         L3 --> M
-        M --> N{CLI 显式 且 key 已存在?}
-        N -->|是| O[model_cfg[field]=值]
-        N -->|否| P[跳过]
+        M --> N{"CLI 显式 且 key 已存在?"}
+        N -->|"是"| O["model_cfg field 字段赋值"]
+        N -->|"否"| P["跳过"]
     end
 
-    O --> Q[cfg 覆盖完成]
+    O --> Q["cfg 覆盖完成"]
     P --> Q
-    Q --> R[build_model_from_cfg 构建并校验]
+    Q --> R["build_model_from_cfg 构建并校验"]
 ```
 
 #### 4.2.2 流程说明
@@ -121,20 +122,20 @@ classDiagram
         -_perf_parser()
         -_accuracy_parser()
         -_custom_dataset_parser()
-        -_api_model_parser()  // 新增
+        -_api_model_parser()
     }
     class ConfigManager {
         +args
         +logger
-        +load_config(workflow)
+        +load_config()
         -_get_config_from_arg()
         -_load_models_config()
-        -_resolve_model_field_name(model_cfg)  // 新增
-        -_apply_cli_api_model_overrides(models)  // 新增
+        -_resolve_model_field_name()
+        -_apply_cli_api_model_overrides()
     }
     ArgumentParser ..> ConfigManager : 传递 args
-    ConfigManager ..> "model dict" : 覆盖
-    ConfigManager ..> build_model_from_cfg : 构建
+    ConfigManager ..> ModelConfig : 覆盖
+    ConfigManager ..> ModelBuilder : 构建
 ```
 
 #### 4.2.4 类图说明
@@ -159,9 +160,9 @@ sequenceDiagram
     CM->>LOAD: 加载 models 配置 (--models 或 --config)
     LOAD-->>CM: model dict 列表
     CM->>CM: _apply_cli_api_model_overrides(models)
-    CM->>CM: _resolve_model_field_name(type) → model/model_name
+    CM->>CM: _resolve_model_field_name(type) 返回 model/model_name
     Note over CM: 覆盖 model/model_name、其余已存在字段
-    CM->>BUILD: cfg['models']
+    CM->>BUILD: cfg 中的 models
     BUILD->>BUILD: _validate_model_cfg 校验覆盖后的值
 ```
 
