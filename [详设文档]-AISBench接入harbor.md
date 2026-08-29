@@ -93,7 +93,7 @@ flowchart TB
 | 序号 | 功能点名称 | 功能点描述 |
 |--|--|--|
 | 1 | 新增 Agent workflow | `WORK_FLOW` 增加 `agent=[AgentEval, AccViz]` 与 `agent_viz=[AccViz]`；`--mode` 可选值增加 `agent` / `agent_viz`；新增专属 worker `AgentEval`（update_cfg 合并 CLI 参数、指派 HarborRunner/HarborAgentTask/NaivePartitioner；do_work 复用 partitioner→clear_repeat_tasks→runner 骨架）。 |
-| 2 | Agent CLI 参数组 | `_agent_parser()` 新增 `agent_args` 组：`-a/--agent`、`--agent-import-path`、`--model`、`--api-base`、`--api-key`、`--ak/--agent-kwarg`、`--ae/--agent-env`、`--agent-deps`、`-p/--path`、`-d/--dataset`、`-n/--n-concurrent`、`-k/--n-attempts`、`-e/--environment`、`--timeout-multiplier`、`--max-retries`、`--include/exclude-task-name`、`--n-tasks`、`--disable-verification`、`--force-build/--no-force-build`、`--host-network`、`--delete/--no-delete`、`--purge-exception-cases`、`-q/--quiet`、`-y/--yes`、`--env-file`、`--monitor-port`。 |
+| 2 | Agent CLI 参数组 | `_agent_parser()` 新增 `agent_args` 组：`-a/--agent`、`--agent-import-path`、`--model`、`--api-base`、`--agent-api-key`、`--ak/--agent-kwarg`、`--ae/--agent-env`、`--agent-deps`、`-p/--agent-dataset-path`、`-d/--dataset`、`-n/--n-concurrent`、`-k/--n-attempts`、`-e/--environment`、`--timeout-multiplier`、`--max-retries`、`--include/exclude-task-name`、`--n-tasks`、`--disable-verification`、`--force-build/--no-force-build`、`--host-network`、`--delete/--no-delete`、`--purge-exception-cases`、`-q/--quiet`、`-y/--yes`、`--env-file`、`--monitor-port`。 |
 | 3 | Harbor 专属 Runner | `HarborRunner(BaseRunner)`：按任务数分流——单任务进程内直跑（日志直出）、多任务子进程拉起 + 主进程看板；维护监控服务与看板生命周期；`--purge-exception-cases` 执行前清理异常 case 目录。 |
 | 4 | 实时监控（Monitor + HTTP 服务） | `HarborMonitor`（两级快照：任务级 + 每 case 级，mtime 增量缓存）+ `HarborMonitorServer`（标准库 http.server）：`/api/tasks/{模型}/{数据集}/` 返回 **result.json 原文**、`/api/tasks/{模型}/{数据集}/{case}` 返回 **case 原始 result.json**，另保留派生快照端点。 |
 | 5 | 兼容全部 Agent 的 Task | `HarborAgentTask(HarborTask)`：名称/import_path 传原始字符串，完整透传 0.21.0 的 `AgentConfig/JobConfig/DatasetConfig/EnvironmentType` 字段；支持本地路径/registry/package 数据集来源；复用旧 HarborTask 结果落盘与断点续跑。 |
@@ -705,7 +705,7 @@ benchmark/
 | IF-08 | `GET /<未知路径>` | 404 `not found` |
 | IF-09 | CLI `ais_bench --help` | 出现 `agent_args` 组；`--mode` 可选值含 `agent`/`agent_viz`；出现 `--purge-exception-cases`、`--monitor-port`、`--host-network` 等 |
 | IF-10 | CLI 参数解析 `--ae`/`--ak` | 落到 `args.agent_env`/`args.agent_kwarg`（dest 正确，非 `ae`/`ak`） |
-| IF-11 | CLI 参数解析 `--model`(多次)/`--api-base`/`--api-key`/`--agent-deps`/`-n`/`-k`/`-p`/`-d` | 映射到对应 runner/task 配置（详见 4.2.2） |
+| IF-11 | CLI 参数解析 `--model`(多次)/`--api-base`/`--agent-api-key`/`--agent-deps`/`-n`/`-k`/`-p`(即 `--agent-dataset-path`)/`-d` | 映射到对应 runner/task 配置（详见 4.2.2），且与 api_model 组的 `--path`/`--api-key` 不冲突 |
 
 > 附：IF 类可结合环境变量注入或 mock 冷启动监控服务，对 `raw_job_result`/`raw_case_result` 用伪造的 harbor job 目录（含 1 个 completed + 1 个 errored + 1 个 running trial）做断言。
 
@@ -722,7 +722,7 @@ benchmark/
 | BZ-07 仅汇总 agent_viz | 已有上次结果 | `--mode agent_viz -a oracle -p /tmp/ds/task_a` | 只输出 summarizer 单表与 `summary/summary_<ts>.csv`，不启动任何 Harbor job |
 | BZ-08 多模型/多agent | 配置多 `model_names` | `--model m1 --model m2` | runner 为每个 model×dataset 划分 task；各自独立 job 目录；summarizer 每个 `model_name` 一行 |
 | BZ-09 CLI 覆盖统一入口 | 配置文件含默认参数 | CLI 传 `-a nop --api-base http://127.0.0.1:9999/v1 -n 2 -k 1 --timeout-multiplier 2.0` | 落盘 config 中 `agent_name="nop"`、`api_base=...`、`args.n_concurrent_trials=2`、`n_attempts=1`、`timeout_multiplier=2.0`；CLI 优先级高于配置文件 |
-| BZ-10 参数跨 Agent 一致性 | 分别用 terminus-2 与 claude-code | 同一套 `--api-base/--api-key` 不加 `--ae` | 两个 agent 都能真正调用 vLLM（terminus-2 走 kwargs、claude-code 走 env），说明统一参数转换生效 |
+| BZ-10 参数跨 Agent 一致性 | 分别用 terminus-2 与 claude-code | 同一套 `--api-base/--agent-api-key` 不加 `--ae` | 两个 agent 都能真正调用 vLLM（terminus-2 走 kwargs、claude-code 走 env），说明统一参数转换生效 |
 
 ### 6.4 异常场景测试
 
