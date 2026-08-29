@@ -480,18 +480,15 @@ sequenceDiagram
     participant FS as 落盘文件
     participant Cache as 快照缓存
     participant Server as HarborMonitorServer
-    participant User as 用户 curl
+    participant User as 用户curl
 
-    rect rgb(235,240,255)
     Note over Loop,FS: 周期性刷新(每 refresh_interval)
     Loop->>M: refresh()
     M->>FS: 读 status_file / job_dir/result.json / trial_*
     M->>Cache: 查 mtime 命中?
     Cache-->>M: 命中则直接复用快照
     M->>M: 未命中则解析并写入缓存
-    end
 
-    rect rgb(240,255,240)
     Note over Server,User: 对外只读服务(daemon)
     User->>Server: GET 任务总览(尾斜杠)
     Server->>M: raw_job_result(name)
@@ -506,7 +503,6 @@ sequenceDiagram
     FS-->>M: case result.json
     M-->>Server: case 原文 或 None
     Server-->>User: 200 JSON 或 404
-    end
 ```
 
 **时序说明**：刷新循环与外部请求互不阻塞（M 内部持锁保证快照一致性）；HTTP 响应优先透出**原文**，派生快照（`snapshot/cases/jobs`）作为兼容能力保留。
