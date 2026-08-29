@@ -475,15 +475,15 @@ stateDiagram-v2
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Loop as Monitor._loop(daemon)
+    participant MonLoop as Monitor._loop(daemon)
     participant M as HarborMonitor
     participant FS as 落盘文件
     participant Cache as 快照缓存
     participant Server as HarborMonitorServer
     participant User as 用户curl
 
-    Note over Loop,FS: 周期性刷新(每 refresh_interval)
-    Loop->>M: refresh()
+    Note over MonLoop,FS: 周期性刷新(每 refresh_interval)
+    MonLoop->>M: refresh()
     M->>FS: 读 status_file / job_dir/result.json / trial_*
     M->>Cache: 查 mtime 命中?
     Cache-->>M: 命中则直接复用快照
