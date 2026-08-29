@@ -356,6 +356,216 @@ sequenceDiagram
 9. 用户可随时 `curl` 获取任务总览（result.json 原文）或某 case 原始结果。
 10. 全部任务结束 → `HarborSummarizer` 读取各 `results/{model}/{dataset}.json`，打印单表并落 csv。
 
+#### 4.2.7 HarborRunner 详细设计
+
+**职责**：承接 `AgentEval.do_work` 产出的 tasks，决定以「进程内直跑」还是「子进程 + 看板 + 监控」方式执行 Harbor job，并管理监控服务、看板、异常 case 清理与中断回收的完整生命周期。顶层不对 Harbor 做任何 import，保证非 agent 环境仍可加载本模块。
+
+**成员与含义**
+
+| 成员 | 类型 / 默认 | 说明 |
+|---|---|---|
+| `task_cfg` | ConfigDict | HarborAgentTask 的 type 配置（来自 eval.runner.task） |
+| `max_num_workers` | int = 1 | 模式 B 并行拉起子进程的最大 Worker 数 |
+| `monitor_port` | int = 0 | HTTP 监控服务端口；0 = 关闭服务 |
+| `refresh_interval` | float = 0.5 | Monitor 扫描与看板刷新周期（秒） |
+| `jobs_dir` / `keep_tmp_file` | str / bool | 兼容保留；临时 param 文件是否保留 |
+| `debug` | bool | debug 模式跳过看板 |
+| `cleanup_timeout` | float = 120 | Ctrl+C 后等待 Harbor 子进程回收容器的最大秒数 |
+| `purge_exception_cases` | bool = False | 执行前清理异常 case 目录（由 CLI `--purge-exception-cases` 且 `--reuse` 注入） |
+| `_active_popens` / `_popen_lock` | list / Lock | 记录仍在运行的子进程，供中断回收追踪 |
+
+**关键流程**
+
+1. `launch(tasks)`：若 `purge_exception_cases` 开启，先对每个 task 执行 `_purge_exception_cases(job_dir)`；随后按 `len(tasks)` 分流：`==1` 走 `_launch_inline`，否则走 `_launch_multi`。
+2. **模式 A（单任务，进程内）** `_launch_inline`：构建 `HarborMonitor`，以 `status_file=None` + `job_dir=_task_job_dir(task)` 注册任务并启动；启动 `HarborMonitorServer`；`TASKS.build` 出 `HarborAgentTask` 后**在主进程内**调 `run(task_state_manager=None)`（无子进程、日志直出、不启看板）；`finally` 停 Server + Monitor，返回 `(name, 0)`。
+3. **模式 B（多任务，子进程）** `_launch_multi`：为每个 task 注册 `status_file`（`work_dir/status_tmp/tmp_<task>.json`）与 `job_dir`；启动 Monitor + Server；`_start_task_board` 启动 `TasksMonitor` 看板线程；`_run_tasks` 并发/串行拉起子进程。
+4. `_run_tasks`：`max_num_workers<=1` 时顺序 `_launch`；否则 `ThreadPoolExecutor` 提交，`KeyboardInterrupt` 时 cancel 未完成 future 后 `raise`，`finally` 里 `shutdown(wait=False)`（不在中断时阻塞 join 工作线程）。
+5. `_launch`（子进程拉起）：`TASKS.build` → `built.cfg.dump(param_file)` → `built.get_command(cfg_path, template)` → `open(out_path)` 重定向 → **`Popen` + `wait()`**（不用 `subprocess.run`，避免中断时 SIGKILL 打断 Harbor 容器回收）；`popen` 登记进 `_active_popens`，仅**正常完成**才移除。
+
+**作业目录推导** `_task_job_dir(task)`：`task['work_dir']/results/{model['abbr']}/{dataset['abbr']}/details`，与 `HarborAgentTask.out_detail_dir/details` 一致。
+
+**异常 case 清理** `_purge_exception_cases(job_dir)`：读 `job_dir/result.json`，从 `stats.evals[*].exception_stats[*]` 及 `trial_results[*].exception_info` 提取异常 case 名集合，逐个 `shutil.rmtree(job_dir/<case名>)`（只删真正存在的目录），删除即打印日志；不匹配任何异常名则直接返回。
+
+**中断回收**：捕获 `KeyboardInterrupt` →
+1. `_stop_board(board)` 立即停看板（终端恢复）；
+2. 打印「Harbor subprocesses received SIGINT and are recycling their containers; waiting for cleanup...」；
+3. `_wait_for_cleanup(timeout=cleanup_timeout)`：轮询 `_active_popens`，**首条心跳立即打印**、之后每 5s 一条 `Waiting for harbor cleanup (N subprocess(es), Xs)...`；当存活子进程数归零即返回；
+4. 超过 `cleanup_timeout` → `_terminate_popens`（SIGTERM → 10s 宽限 → SIGKILL）兜底；
+5. `raise SystemExit(130)` 干净退出（不打印调用栈）。
+`finally` 中 `board.join(timeout=2)`、`server.stop()`、`monitor.stop()`、`TasksMonitor.rm_tmp_files(work_dir)`。
+
+**异常处理汇总**：模式 A 异常 → `logger.exception` + 返回 `(name, 1)`；子进程非零退出 → 走 `RUNNER_CODES.TASK_FAILED` 记录并返回码；环境/参数非法 → 抛给上层。
+
+**关键 UML 图（状态图）**：描述 `launch` 后 Runner 的完整生命周期与中断回收状态迁移。
+
+```mermaid
+stateDiagram-v2
+    [*] --> LAUNCH
+    LAUNCH --> PURGE : purge_exception_cases 开启
+    LAUNCH --> DISPATCH
+    PURGE --> DISPATCH : 删除异常case目录
+    DISPATCH --> MODE_A : len(tasks)==1
+    DISPATCH --> MODE_B : len(tasks)>1
+    MODE_A --> RUNNING : 进程内直跑 HarborAgentTask / 日志直出 / 不启看板
+    MODE_B --> RUNNING : 子进程并发拉起 / 主进程TasksMonitor看板 / Monitor+Server
+    RUNNING --> COMPLETED : 全部任务结束
+    RUNNING --> INTERRUPTED : Ctrl+C(KeyboardInterrupt)
+    INTERRUPTED --> STOP_BOARD : _stop_board 立即停看板
+    STOP_BOARD --> WAIT_CLEANUP : 打印"waiting for cleanup"
+    WAIT_CLEANUP --> CLEANED : _active_popens 全部退出
+    WAIT_CLEANUP --> FORCE_KILL : 超过 cleanup_timeout
+    FORCE_KILL --> CLEANED : SIGTERM→10s→SIGKILL
+    CLEANED --> EXIT130 : SystemExit(130)
+    COMPLETED --> CLEANUP_FINAL
+    EXIT130 --> CLEANUP_FINAL
+    CLEANUP_FINAL --> [*] : board.join + server.stop + monitor.stop + rm_tmp_files
+```
+
+**状态说明**：`COMPLETED` 为正常路径；`INTERRUPTED` 起为 Ctrl+C 路径，先停看板恢复终端，再等待 Harbor 子进程回收容器（心跳可见），超时则强制终止，最终统一走 `SystemExit(130)` 经 `CLEANUP_FINAL` 释放 Monitor/Server/临时文件。
+
+#### 4.2.8 HarborMonitor 详细设计
+
+**职责**：以 Harbor 落盘文件为唯一信息源，周期性构建每个 task 的「任务级 + 每 case 级」两级快照，并对外提供只读查询（含透出原始 result.json）。全部用标准库，零新增依赖。
+
+**数据模型（两级快照）**
+
+任务级快照 `snapshot(task_name)`：
+```json
+{
+  "task_name": "abbrM/abbrD",
+  "status": "not start", "process_id": null,
+  "finish_count": null, "total_count": null, "progress_description": null,
+  "start_time": null, "log_path": null, "job_dir": ".../details",
+  "harbor": { "n_total_trials":..., "n_running_trials":..., "n_completed_trials":...,
+              "n_errored_trials":..., "n_pending_trials":..., "n_cancelled_trials":...,
+              "n_retries":..., "evals": {} },
+  "cases": [ { "trial_name":..., "task_name":..., "status": "running|completed|errored|cancelled",
+               "reward":..., "rewards":..., "exception": {...}, "verifier": {...},
+               "timings": {...}, "agent": {...}, "extra": {} } ]
+}
+```
+
+每 case（trial）快照 `_scan_trial(trial_dir)`：
+- 有 `result.json`：按 mtime 缓存命中则直接返回；否则 `_case_from_result`（依据 `exception_info` 推导 `completed/errored/cancelled`，读 `verifier_result.rewards`）；
+- 无 `result.json`（仍 running）：`_case_from_files`（读 `exception.txt`、判断 `agent/trajectory.json`、`timings.started_at` 用目录 mtime）。
+
+**信息源与增量缓存**
+- 任务级：`status_file`（`status_tmp` JSON 列表，逐条 merge 使最新写覆盖）+ `job_dir/result.json`（其 `stats` 全量透传为 `harbor` 字段）；
+- case 级：`trial_*/result.json`、`trial_*/exception.txt`、`trial_*/verifier/{reward.json,test-stdout.txt,test-stderr.txt,ctrf.json}`、`trial_*/agent/trajectory.json`、`trial_*/trial.log`；
+- 缓存：`_job_result_cache` / `_case_cache` 以「文件绝对路径 + mtime」为 key，mtime 未变则复用，避免高频全量扫描；stdout/stderr 仅取尾部（默认 50 行 / 4096 字符）。
+
+**线程安全 & 生命周期**
+- 读写均持 `_lock`；`start()` 启动 daemon `_loop` 线程，每 `refresh_interval` 执行 `refresh()`；`stop()` 置 `_stop` 事件，循环自然退出；单次扫描异常被吞掉不影响主循环。
+
+**查询接口**
+- `snapshot(task_name=None)`：单任务或全部任务级快照；
+- `cases(task_name)`：某任务的所有 case 快照列表；
+- `jobs()`：每任务汇编 `{task_name, job_dir, harbor, case_status_counts}`；
+- `raw_job_result(task_name)`：直接返回 `job_dir/result.json` 原文 dict；
+- `raw_case_result(task_name, case)`：`case` 支持三种匹配（`trial_00000` 目录名 / 数字序号 `0` / Harbor 任务名如 `astropy__astropy-12907`，后者按 trial 的 `config.json` 任务名匹配），返回该 case 的 `result.json` 原文。
+
+**HarborMonitorServer（HTTP 服务）**
+- 基于 `http.server.ThreadingHTTPServer`，daemon 线程 `serve_forever`；`start()` 返回实际绑定端口（`port=0` 则返回 None 不启服务）；`stop()` 调 `shutdown()+server_close()`。
+- 路由：`/api/health`、`/api/tasks`、`/api/tasks/{模型}/{数据集}/`（尾斜杠→`raw_job_result` 原文）、`/api/tasks/{模型}/{数据集}/{case}`（→`raw_case_result` 原文）、`/api/tasks/{模型}/{数据集}/cases`（派生明细）、`/api/tasks/{模型}/{数据集}`（派生快照，兼容）、`/api/jobs`；未知路径 404，未完成的 case/任务缺结果返回 404 与明确错误信息，内部异常返回 500。
+
+**异常处理汇总**：文件丢失/JSON 损坏/编码异常统一返回 None 或推导为 running，绝不抛到请求线程；单次 `refresh` 失败吞掉，保持监控循环健壮。
+
+**关键 UML 图（时序图）**：描述监控循环周期刷新与 HTTP 服务对外透出任务的原始/派生信息的交互。左侧为 daemon `_loop` 刷新链路，右侧为用户请求实时查询链路。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Loop as Monitor._loop(daemon)
+    participant M as HarborMonitor
+    participant FS as 落盘文件
+    participant Cache as 快照缓存
+    participant Server as HarborMonitorServer
+    participant User as 用户 curl
+
+    rect rgb(235,240,255)
+    Note over Loop,FS: 周期性刷新(每 refresh_interval)
+    Loop->>M: refresh()
+    M->>FS: 读 status_file / job_dir/result.json / trial_*
+    M->>Cache: 查 mtime 命中?
+    Cache-->>M: 命中则直接复用快照
+    M->>M: 未命中则解析并写入缓存
+    end
+
+    rect rgb(240,255,240)
+    Note over Server,User: 对外只读服务(daemon)
+    User->>Server: GET 任务总览(尾斜杠)
+    Server->>M: raw_job_result(name)
+    M->>FS: 读 job_dir/result.json
+    FS-->>M: dict
+    M-->>Server: result.json 原文
+    Server-->>User: 200 JSON
+
+    User->>Server: GET case 详情
+    Server->>M: raw_case_result(name, case)
+    M->>FS: 匹配 trial_* 目录名/序号/任务名
+    FS-->>M: case result.json
+    M-->>Server: case 原文 或 None
+    Server-->>User: 200 JSON 或 404
+    end
+```
+
+**时序说明**：刷新循环与外部请求互不阻塞（M 内部持锁保证快照一致性）；HTTP 响应优先透出**原文**，派生快照（`snapshot/cases/jobs`）作为兼容能力保留。
+
+#### 4.2.9 HarborSummarizer 详细设计
+
+**职责**：读取各 `results/{model}/{dataset}.json` 汇总结果，**仅打印一张大表格 + 仅落一个 csv**，「足够精简、无冗余格式」。为独立类（显式声明，不继承 `DefaultSummarizer`），完全摒除 AISBench 默认的 txt/md/多 metric 透视逻辑。
+
+**列定义（数据驱动，自由拓展）**
+```python
+COLUMNS = ['agent', 'model_name', 'dataset', 'avg_score', 'correct', 'wrong', 'exception']
+```
+- 表头 = 列 key（简短英文），列序 = `COLUMNS` 顺序；
+- **加列机制**：向 `COLUMNS` 追加一个 key，并在 `_build_row` 的返回 dict 里填充同名 key 即可，`summarize` 与 csv 写入自动适配，无需改其它逻辑。
+
+**构造与汇总**
+- `__init__(config)`：存 `model_cfgs = config['models']`、`dataset_cfgs = config['datasets']`、`work_dir = config['work_dir']`；
+- `summarize(time_str=None)`：
+  1. 遍历 `model_cfgs × dataset_cfgs`，调用 `_build_row(model_cfg, dataset_abbr)`；
+  2. `_build_row` 返回 None（结果文件缺失）则跳过；无任何行时 `logger.warning` 并返回；
+  3. 打印 `tabulate(table, headers='firstrow', tablefmt='grid')` 单表；
+  4. 写 `work_dir/summary/summary_{time_str}.csv`（`csv.writer`，表头 + 每行字符串化，缺列填 `-`）。
+
+**行字段取值**
+| 字段 | 来源 |
+|---|---|
+| `agent` | `model_cfg['agent_name']`（缺省回退 `model_cfg['abbr']`） |
+| `model_name` | `model_cfg['model_names']` 逗号连接，空则 `-` |
+| `dataset` | `datasets[].abbr` |
+| `avg_score` | `results/{model}/{dataset}.json` 的 `avg_score` |
+| `correct` | `reward_distribution` 中 `score>=1.0` 的 `count` 之和 |
+| `wrong` | `reward_distribution` 中 `0<=score<1.0` 的 `count` 之和 |
+| `exception` | `result['n_errors']` |
+
+**异常处理汇总**：结果文件不存在 → 该行跳过（返回 None）；无任何结果 → warning 返回；字段缺省 → 填 `-`。整体「读已落盘结果做纯展示」，不触发 Harbor job、不新增文件格式。
+
+**关键 UML 图（活动图）**：描述 `summarize` 的处理流程与分支。
+
+```mermaid
+flowchart TD
+    A["开始 summarize(time_str)"] --> B["遍历 model_cfgs × dataset_cfgs"]
+    B --> C{"_build_row(model_cfg, dataset_abbr)\n有结果?"}
+    C -- "否（结果文件缺失）" --> D["跳过该行"]
+    C -- "是" --> E["收集 row\nagent / model_name / dataset /\navg_score / correct / wrong / exception"]
+    D --> F{"还有 model×dataset?"}
+    E --> F
+    F -- "是" --> B
+    F -- "否" --> G{"rows 为空?"}
+    G -- "是" --> H["logger.warning 返回"]
+    G -- "否" --> I["打印 tabulate 单表\n(tablefmt=grid)"]
+    I --> J["写 work_dir/summary/summary_<time>.csv"]
+    J --> K["结束"]
+    H --> K
+```
+
+**活动说明**：核心是「数据驱动列」——`COLUMNS` 决定表头与列序，`_build_row` 产出每行 dict；遇到结果缺失自动跳过，全空则告警返回；输出始终为一张表 + 一个 csv。
+
+**与既有流程的衔接**：接口保持 `HarborSummarizer(config=cfg)` + `summarize(time_str=...)`，`AccViz` 的 `build_from_cfg` 构建与调用不变（`workers.py` 中 AccViz 仅对非 accuracy 的 summarize 做 type 兜底，Harbor 场景直接使用本类）。
+
 ### 4.3 数据库及文件持久化设计（可选）
 
 本方案无数据库操作；涉及文件落盘如下：
@@ -470,30 +680,65 @@ benchmark/
 
 ## 6 测试设计（必要）
 
+> 测试目标：覆盖 3 节「功能点分解」的全部 12 个功能点，且要求测试用例能对验收形成闭环。为增强可执行性，6.3/6.4 采用「用例编号 + 前置条件 + 操作步骤 + 预期结果」格式；6.1/6.2 给出 UT 与接口级断言清单。执行环境：Python 3.12+、Docker、`uv`（hello-world 的 verifier 用 uvx）、已装 `requirements/agent.txt`。
+
 ### 6.1 单元测试（UT）
 
-- `AgentParamAdapter.translate`：terminus-2→kwargs、claude-code/mini-swe-agent→env、兜底约定、`AGENT_DEFAULT_KWARGS` 注入、优先级（显式覆盖翻译值与默认）。
-- `HarborAgentTask._build_job_config`：Agent/Job/Dataset/Environment 字段映射正确；单 task 目录→`config.tasks`、数据集目录→`config.datasets`；断点续跑检测。
-- `HarborMonitor.raw_job_result / raw_case_result`：三种 case 匹配方式（trial 目录/序号/task 名）及 404 返回。
-- `HarborSummarizer._build_row`：正确/错误/异常计数与 avg_score 读取。
-- `_purge_exception_cases`：从 result.json 的 `exception_stats` 提取并删除 case 目录。
-- `_job_metrics`：correct/wrong/exception/avg_score 聚合。
+| 用例 | 被测对象 | 断言项 |
+|---|---|---|
+| UT-01 | `AgentParamAdapter.translate` | terminus-2→`kwargs["api_base"]`；claude-code/mini-swe-agent→`env[ANTHROPIC_BASE_URL / OPENAI_BASE_URL]` + api_key；兜底约定 `OPENAI_*`；`AGENT_DEFAULT_KWARGS`（mini-swe-agent 注入 `config.model.model_class=litellm`）生效；显式 `--ak`/`agent_kwargs` 覆盖翻译值与默认值 |
+| UT-02 | `parse_env_strings / parse_kwarg_strings` | `["KEY=VALUE","K2=V2"]`→dict；非法项（无 `=`、空 key）按约定处理 |
+| UT-03 | `HarborAgentTask._build_job_config` | Agent/Job/Dataset/Environment 各字段映射正确；单 task 目录→`config.tasks`、数据集目录→`config.datasets`；非法 agent 名（`AgentName.values()` 外且非 `:` 自定义路径）报清晰错误 |
+| UT-04 | `HarborAgentTask._job_metrics` | 给定 `result.json` 的 `trial_results`，correct/wrong/exception/avg_score 计数与均值正确；无 reward 的异常 case 不计入 correct/wrong |
+| UT-05 | `HarborMonitor.raw_case_result` | case 以 `trial_00000` / 序号 `0` / harbor 任务名（`config.json` 任务名）三种方式均能命中；不存在返回 None；`raw_job_result` 返回 `job_dir/result.json` 原文 |
+| UT-06 | `HarborMonitor` 快照缓存 | 相同 mtime 不重读（命中缓存）；mtime 变化后重读 |
+| UT-07 | `HarborSummarizer._build_row` | reward_distribution 中 `score>=1`/`0<=score<1` 计数、`n_errors`、`avg_score` 读取正确；结果文件缺失返回 None |
+| UT-08 | `HarborRunner._purge_exception_cases` | 从 `stats.evals[*].exception_stats`(+`trial_results.exception_info`) 提取 case 名并删除 `job_dir/<case>`；无 `result.json`/无异常名则返回；目录不存在不报错 |
 
 ### 6.2 接口测试
 
-- 按 4.4 接口描述校验：`/api/tasks/{模型}/{数据集}/` 返回 result.json 原文；`/api/tasks/{模型}/{数据集}/{case}` 返回 case 原文；`cases`/s 增点返回派生快照；不存在的任务/case 返回 404 与明确错误。
-- CLI 参数组：`ais_bench --help` 出现 agent_args 组；`--mode` 可选值含 agent/agent_viz；`--ae/--ak` 解析到 `agent_env/agent_kwarg`（dest 正确）。
+| 用例 | 请求 / 动作 | 预期结果 |
+|---|---|---|
+| IF-01 | `GET /api/health` | `{"status":"ok"}` |
+| IF-02 | `GET /api/tasks/{模型}/{数据集}/`（尾斜杠） | 返回 `job_dir/result.json` 原文（含 `stats.evals[*].exception_stats`） |
+| IF-03 | `GET /api/tasks/{模型}/{数据集}/trial_00000` | 返回该 case 的 `result.json` 原文 |
+| IF-04 | `GET /api/tasks/{模型}/{数据集}/0` 与 `/{harbor任务名}` | 同样命中该 case；两种别名等价 |
+| IF-05 | `GET /api/tasks/{模型}/{数据集}/cases`、`/{模型}/{数据集}`(无尾斜杠)、`/api/jobs`、`/api/tasks` | 返回派生快照 / case 状态明细 / job 聚合（含 `case_status_counts`） |
+| IF-06 | `GET /api/tasks/不存在模型/不存在数据集/` | 404 + 明确错误信息 |
+| IF-07 | `GET /api/tasks/{模型}/{数据集}/不存在case` | 404 + `case '...' result not available` |
+| IF-08 | `GET /<未知路径>` | 404 `not found` |
+| IF-09 | CLI `ais_bench --help` | 出现 `agent_args` 组；`--mode` 可选值含 `agent`/`agent_viz`；出现 `--purge-exception-cases`、`--monitor-port`、`--host-network` 等 |
+| IF-10 | CLI 参数解析 `--ae`/`--ak` | 落到 `args.agent_env`/`args.agent_kwarg`（dest 正确，非 `ae`/`ak`） |
+| IF-11 | CLI 参数解析 `--model`(多次)/`--api-base`/`--api-key`/`--agent-deps`/`-n`/`-k`/`-p`/`-d` | 映射到对应 runner/task 配置（详见 4.2.2） |
+
+> 附：IF 类可结合环境变量注入或 mock 冷启动监控服务，对 `raw_job_result`/`raw_case_result` 用伪造的 harbor job 目录（含 1 个 completed + 1 个 errored + 1 个 running trial）做断言。
 
 ### 6.3 业务场景测试
 
-- 单个 Harbor 任务（`-a oracle`/`-a nop`）：验证模式 A 日志直出 + 结果 json 字段与旧版一致 + summarizer 单表/单 csv。
-- 多个 Harbor 任务：验证看板进度与 Extend Parameters 实时指标、`/api/tasks` 与 `/api/jobs` 聚合。
-- `--purge-exception-cases`（结合 `--reuse`）：异常 case 目录被删除、重跑后已重试；不指定 `--reuse` 时不生效。
-- `agent_viz`：仅汇总已有结果，不拉起 Harbor job。
+| 用例 | 前置条件 | 操作步骤 | 预期结果 |
+|---|---|---|---|
+| BZ-01 单任务模式A | 本地 hello-world 单 task 目录 `/tmp/ds/task_a`；oracle agent | `ais_bench <cfg> --mode agent -a oracle --model none -p /tmp/ds/task_a --monitor-port 8788` | 进程内直跑、日志直出（无子进程 out 重定向痕迹）；`Running Harbor Job` tqdm 可见；启动日志出现 `Harbor monitor server started at ...:8788`；结束打印 summarizer 单表；`find outputs -name "*.json"` 结果显示 avg_score≈1.0，字段与旧版一致（`total_count/n_errors/avg_score/reward_distribution/...`） |
+| BZ-02 失败 case 上报 | 同 BZ-01，nop agent | 运行期间 `curl -s .../cases` | case `status=completed`、`reward=0.0`、`verifier.ctrf.failed=1`；`results/{模型}/{数据集}.json` 的 `reward_distribution` 含 score=0 计数 |
+| BZ-03 多任务模式B + 看板 | 双数据集配置（task_a/task_b 两个 dataset） | `ais_bench <cfg2d> --mode agent --monitor-port 8789` | 主进程启动看板打印 2 个任务进度条；Extend Parameters 每 2s 刷新 `{'correct':..,'wrong':..,'exception':..,'avg_score':..}`；两任务均成功；`/api/tasks` 返回 2 个任务，`/api/jobs` 的 `case_status_counts` 均 `{"completed":1}` |
+| BZ-04 实时监控查询 | 运行 BZ-03 中 | 终端2 依次 `curl /api/health /api/tasks /api/tasks/{m}/{d}/ /api/tasks/{m}/{d}/{case} /api/jobs` | task `status` 经历 `start→running→finish`；任务总览返回 result.json 原文；case 由 `running`→`completed` |
+| BZ-05 单任务断点续跑 | bug 环境 | 相同配置连续跑两次 | 第二次日志出现 `Resuming job from ...`，不重复已完成 trial、不重建环境，直接复用已有 result.json |
+| BZ-06 异常用例自动重试 | 首次运行有 2 个 CancelledError 异常 case | `--reuse` + `--purge-exception-cases` 重跑 | 执行前删除 `details/<异常case名>/` 目录并打印 `Purged exception case dir: ...`；重跑后这 2 个 case 被重新调度并执行；`--reuse` 不带该开关时不删 |
+| BZ-07 仅汇总 agent_viz | 已有上次结果 | `--mode agent_viz -a oracle -p /tmp/ds/task_a` | 只输出 summarizer 单表与 `summary/summary_<ts>.csv`，不启动任何 Harbor job |
+| BZ-08 多模型/多agent | 配置多 `model_names` | `--model m1 --model m2` | runner 为每个 model×dataset 划分 task；各自独立 job 目录；summarizer 每个 `model_name` 一行 |
+| BZ-09 CLI 覆盖统一入口 | 配置文件含默认参数 | CLI 传 `-a nop --api-base http://127.0.0.1:9999/v1 -n 2 -k 1 --timeout-multiplier 2.0` | 落盘 config 中 `agent_name="nop"`、`api_base=...`、`args.n_concurrent_trials=2`、`n_attempts=1`、`timeout_multiplier=2.0`；CLI 优先级高于配置文件 |
+| BZ-10 参数跨 Agent 一致性 | 分别用 terminus-2 与 claude-code | 同一套 `--api-base/--api-key` 不加 `--ae` | 两个 agent 都能真正调用 vLLM（terminus-2 走 kwargs、claude-code 走 env），说明统一参数转换生效 |
 
 ### 6.4 异常场景测试
 
-- 断链/超时：Harbor 服务不可达、单 case Agent 超时（`timeout_multiplier`/各类 timeout 覆盖项）。
-- Ctrl+C 优雅回收：立即停看板、心跳打印、容器回收后 `SystemExit(130)`；极端下 `cleanup_timeout` 超时 SIGTERM/SIGKILL 兜底；子进程容器已回收但被状态线程卡住时经 `except BaseException` 正常退出。
-- 全部/部分失败：部分 case 异常（correct/wrong/exception 计数正确）、全部异常（summarizer 仍输出、avg_score 无酬金显示 `-`）。
-- 依赖隔离：仅安装 `agent.txt` 环境执行 `python -c "from ais_bench.benchmark.cli.workers import WORK_FLOW"` 通过（无 torch/transformers/datasets 报错）。
+| 用例 | 前置条件 | 操作步骤 | 预期结果 |
+|---|---|---|---|
+| EX-01 模型服务不可达 | vLLM 未启动/端口错误 | `--api-base http://127.0.0.1:9999/v1` 跑单任务 | job 可启动但 case 走 Agent 失败/超时；`result.json` 统计 `n_errored`/异常分布正确；summarizer 仍正常输出、avg_score 合理（无 reward 显示 `-`）；进程不崩溃 |
+| EX-02 Agent 超时 | 配 `--timeout-multiplier`/各 timeout 覆盖项 | 故意制造慢 Agent | 单 case 超时不再无限等待；记入 exception；其余 case 正常完成；正确/错误/异常计数互斥正确 |
+| EX-03 部分 case 失败 | 数据集含必然失败 case | 跑完全任务 | `correct+wrong+exception==total_count`；exception 的 case 不计入 correct/wrong；看板指标与落盘 `result.json` 一致 |
+| EX-04 全部失败 | 所有 case 必失败 | 跑完 | summarizer 仍输出表格，`avg_score` 显示 `-` 或 0，不抛异常；csv 正常落盘 |
+| EX-05 Ctrl+C 优雅回收 | BZ-03 运行中 | 按一次 Ctrl+C | 看板立即消失 → 打印 `Interrupted...waiting for cleanup` → 首条心跳 `0s` 立即出现 → 每 5s 心跳 → 子进程回收容器后打印 `Harbor cleanup finished, exiting.` → 进程以 130 退出，**无需二次 Ctrl+C**，且无 KeyboardInterrupt 调用栈 |
+| EX-06 Ctrl+C 超时兜底 | 子进程不退出（模拟卡死） | 按 Ctrl+C 后等待 `cleanup_timeout` | 打印 `terminating them and exiting` → SIGTERM→10s→SIGKILL，进程必然退出 |
+| EX-07 中断后子进程卡死线程 | 旧 bug：容器已回收但 `manager_t` 线程卡死 | Ctrl+C | 子进程经 `except BaseException` 置状态 `error`，`TaskStateManager` 线程退出，子进程正常退出（无 "卡 3 分钟" 现象） |
+| EX-08 依赖缺失导入 | 仅装 `agent.txt` 的最小环境 | `python -c "from ais_bench.benchmark.cli.workers import WORK_FLOW; print(sorted(WORK_FLOW.keys()))"` | 打印 `['agent','agent_viz','all',...]`，无 `ModuleNotFoundError`（torch/transformers/datasets 未装）；再 `python -c "import torch"` 若报错则进一步证明隔离 |
+| EX-09 结果文件损坏 | 伪造被截断的 result.json | 触发 Monitor/summarizer | 读取返回 None/跳过，不抛异常；HTTP 返回 404 或空快照；监控循环继续运行 |
+| EX-10 并发写入 | 多任务并发写各自 job 目录 | 模式 B 同时跑 | 各 job 目录互不干扰；`_active_popens` 与 monitor 快照按 task 隔离正确 |
